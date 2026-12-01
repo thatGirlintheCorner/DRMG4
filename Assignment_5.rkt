@@ -170,7 +170,8 @@
                      (define s (read-line))
                      (if (string? s) (strV s) (strV "")))]
     [('begin (list params ...)) (last (cast (for/list : (Listof Any) ([p : ExprC (cast params (Listof ExprC))])
-                                    (interp p top-env)) (Listof Value)))] ;;CODE THAT NEEDS FIXING RIGHT HERE
+                                    (interp p top-env)) (Listof Value)))]
+    [('++ a b ...) ];;CODE THAT NEEDS FIXING RIGHT HERE
     [(o v)
      (define vals : (Listof String)
        (for/list ([i v])

@@ -37,25 +37,59 @@
 (struct strV ([s : String]) #:transparent)
 (struct cloV ([args : (Listof Symbol)] [body : ExprC] [env : Env]) #:transparent)
 (struct primV ([op : Symbol] ) #:transparent)
+(struct arrayV ([start : Natural] [len : Natural]) #:transparent)
+(struct nullV #:transparent)
+
+
+(define (make-store [sz : Natural]) : (Vectorof Value)
+  (if (< sz 16) (error "DRMG: store size is too small")) ;;if you try to make a store that is too small to fit all the primitives, error.
+  (: store (Vectorof Value))
+  (define store (make-vector sz))
+  (vector-set! store 0 (NumV 16)) ;;HERE WE STORE WHERE THE NEXT EMPTY SPOT IN THE STORE IS
+  (vector-set! store 1 (boolV #t))
+  (vector-set! store 2 (boolV #f))
+  (vector-set! store 3 (primV '+))
+  (vector-set! store 4 (primV '-))
+  (vector-set! store 5 (primV '*))
+  (vector-set! store 6 (primV '/))
+  (vector-set! store 7 (primV '<=))
+  (vector-set! store 8 (primV 'substring))
+  (vector-set! store 9 (primV 'strlen))
+  (vector-set! store 10 (primV 'equal?))
+  (vector-set! store 11 (primV 'error))
+  (vector-set! store 12 (primV 'make-array))
+  (vector-set! store 13 (primV 'array))
+  (vector-set! store 14 (primV 'aref))
+  (vector-set! store 15 (primV 'aset!)))
 
 ;; top environment
+;;now we bind each thing to a spot in the store
 (define top-env (list
-                 (binding 'true (boolV #t))
-                 (binding 'false (boolV #f))
-                 (binding '+ (primV '+))
-                 (binding '- (primV '-))
-                 (binding '* (primV '*))
-                 (binding '/ (primV '/))
-                 (binding '<= (primV '<=))
-                 (binding 'substring (primV 'substring))
-                 (binding 'strlen (primV 'strlen))
-                 (binding 'equal? (primV 'equal?))
-                 (binding 'error (primV 'error))
-                 (binding 'println (primV 'println))
-                 (binding 'read-num (primV 'read-num))
-                 (binding 'read-str (primV 'read-str))
-                 (binding 'begin (primV 'begin))
-                 (binding '++ (primV '++))))
+                 (binding 'true 1)
+                 (binding 'false 2)
+                 (binding '+ 3)
+                 (binding '- 4)
+                 (binding '* 5)
+                 (binding '/ 6)
+                 (binding '<= 7)
+                 (binding 'substring 8)
+                 (binding 'strlen 9)
+                 (binding 'equal? 10)
+                 (binding 'error 11)
+                 (binding 'make-array 12)
+                 (binding 'array 13)
+                 (binding 'aref 14)
+                 (binding 'aset! 15)))
+
+(define (set-next [store : (Vectorof Value)] [val : Value]) : Void
+  (if (> (+ (numV-n (vector-ref store 0)) 1) (vector-length store)) (error "DRMG: Store ran out of space")) ;;if there is no more room in the snack error
+  ;; set the thing at the empty space to be the value we want it to be
+  (vector-set! store (numV-n (vector-ref store 0)) val)
+  ;; increment the first value
+  (vector-set! store 0 (numV (+ (numV-n (vector-ref store 0)) 1))))
+
+(define (get-next [store : (Listof Value)]) : Real
+  (numV-n (vector-ref store 0)))
 
 ;; check-id
 ;; check for the validity of ids
@@ -67,6 +101,8 @@
     [(equal? id '%) #f]
     [(equal? id '->) #f]
     [(equal? id 'in) #f]
+    [(equal? id 'rocal) #f]
+    [(equal? id ':=) #f]
     [else #t]))
 
 (check-equal? (check-id 'if) #f)
@@ -85,7 +121,9 @@
     [(boolV b) (if b "true" "false")]
     [(strV s) (format "~v" s)]
     [(cloV _ _ _) "#<procedure>"]
-    [(primV _) "#<primop>"]))
+    [(primV _) "#<primop>"]
+    [(arrayV _) "#<array>"]
+    [(nullV) "#<null>"]))
 
 (check-equal? (serialize (numV 3)) "3")
 (check-equal? (serialize (boolV #t)) "true")
@@ -139,7 +177,7 @@
 
 ;; apply-op
 ;; apply the primitive operations to given values
-(define (apply-op [op : Symbol] [vals : (Listof Value)]) : Value
+(define (apply-op [op : Symbol] [vals : (Listof Value)] [store : (Vectorof Value)]) : Value
   (match* (op vals)
     [('+ (list (numV a) (numV b))) (numV (+ a b))]
     [('- (list (numV a) (numV b))) (numV (- a b))]
@@ -159,26 +197,28 @@
                               (boolV (equal? a b))
                               (boolV #f))]
     [('error (list v)) (error 'apply-op "DRMG: user-error in ~e" (serialize v))]
-    [('println (list (strV s))) (begin (displayln s)
-                                (boolV #t))] ;;IS THERE A WAY TO SET THE RETURN VALUE TO BE ANY???
-    [('read-num '()) (begin (display "> ")
-                     (flush-output)
-                     (define n (read-line))
-                     (if (real? n) (numV n) (error 'apply-op "DRMG: read-num requires a real number")))]
-    [('read-str '()) (begin (display "> ")
-                     (flush-output)
-                     (define s (read-line))
-                     (if (string? s) (strV s) (strV "")))]
-    [('begin (list params ...)) (last (cast (for/list : (Listof Any) ([p : ExprC (cast params (Listof ExprC))])
-                                    (interp p top-env)) (Listof Value)))]
-    [('++ a b ...) ];;CODE THAT NEEDS FIXING RIGHT HERE
+    ;;IM NOT SURE I DID THIS QUITE RIGHT
+    [('make-array (numV sz) val) (if (< sz 1) (error 'apply-op "DRMG: size is too smalle ~e" sz)
+                                     (begin
+                               (for ([i (in-range sz)])
+                                 (set-next store val))
+                               (arrayV (- (get-next store) sz) sz)))]
+    [(('array vals) ...) (if (< (length vals) 1) (error 'apply-op "DRMG: must give values") ;;this is a bad error message
+                         (begin
+                         (for ([v vals])
+                           (set-next store v))
+                         (arrayV (- (get-next store) (length vals)) (length vals))))]
+    [('aref (list (arrayV start len) (numV index))) (if (or (>= index len) (< len 0)) (error 'apply-op "DRMG: index out of bounds")
+                                                 (vector-ref store (+ start index)))]
+    [('aset! (list (arrayV start len) (numV index) val)) (if (>= index len) (error 'apply-op "DRMG: index out of bounds")
+                                                 (begin
+                                                  (vector-set! store (+ start index) val)
+                                                  (nullV)))]
     [(o v)
      (define vals : (Listof String)
        (for/list ([i v])
          (serialize i)))
      (error 'apply-op "DRMG: invalid use of ~e on ~e" o vals)]))
-
-(define (++help) )
 
 ;; parse
 ;;parse without checking 4 duplicates
@@ -243,7 +283,7 @@
 
 ;; interp
 ;; interperates provided abstact sytax trees in the form of ExprC's into values
-(define (interp [exp : ExprC] [env : Env]) : Value
+(define (interp [exp : ExprC] [env : Env] [store : (Vectorof Value)]) : Value
   (match exp
     ;; numC
     [(numC n) (numV n)]
@@ -264,22 +304,23 @@
         (interp body
                 ;; extend current env with interpretations of args
                 (extend-env syms vals clo-env))]
-       [(primV op) (apply-op op vals)]
+       [(primV op) (apply-op op vals store)]
        [other (error 'interp "DRMG: ~e must be a valid function" (serialize other))])]
     ;; ifC
     [(ifC c t f)
-     (match (interp c env)
-       [(boolV #t) (interp t env)]
-       [(boolV #f) (interp f env)]
+     (match (interp c env store)
+       [(boolV #t) (interp t env store)]
+       [(boolV #f) (interp f env store)]
        [other (error 'interp "DRMG: ~e must evaluate to a boolean value"
                      (serialize other))])]))
 
 ;; top-interp
 ;; calls parse and interp on a given program
 ;; returns a string of the included ExprC's and the final result
-(define (top-interp [s : Sexp]) : String
-  (serialize (interp (parse s) top-env)))
+(define (top-interp [s : Sexp] [store : (Vectorof Value)]) : String
+  (serialize (interp (parse s) top-env store)))
 
+;;all the tests are broken now bc they need a store... YAY
 (check-equal? (top-interp '{local
                              [fact = {% self n -> {if {<= n 0}
                                                       1
@@ -433,31 +474,3 @@
  
 (check-exn (regexp (regexp-quote "DRMG4: Syntax error on input '()"))
            (lambda () (parse '())))
-
-;; Assignment 5 program
-;; Bill Splitter & Tip Calculator
-
-(define example-program
-  '{begin {println "Welcome to your payment helper!"}
-          {println "Need to split a bill?
-Don't want to do the math for calculating a tip?
-Don't stress, we've got you covered."}
-          {println "Enter the total bill amount as a number (e.g., 23 for $23.00)"}
-          {local [bill = {read-num}]
-            in
-            {println "Enter the percentage you want to tip (e.g., 15 for 15%)"}
-            {local [tip-percent = {read-num}]
-              in
-              {println "Enter the number of people splitting the bill"}
-              {local [ppl = {read-num}]
-                     [tip = {* bill {/ tip-percent 100}}]
-                in
-                {println {++ "The total amount of the tip is: $" tip}}
-                {local [bill-w-tip = {+ bill tip}]
-                  in
-                  {println {++ "The total cost of the bill with the tip is: $" bill-w-tip}}
-                  {local [cost-per-person = {/ bill-w-tip ppl}]
-                    in
-                    {println {++ "The cost per person amounts to: $" cost-per-person}}}}}}}})
-
-(top-interp example-program)
