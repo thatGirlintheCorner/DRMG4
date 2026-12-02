@@ -234,35 +234,18 @@
          (StrV (substring s start stop))
          (error 'apply-op "DRMG: invalid use of substring"))]
     [('strlen (list (StrV s))) (NumV (string-length s))]
-    [('equal? (list a b)) (if (and (data? a) (data? b))
+    [('num-eq? (list a b)) (if (and (real? a) (real? b))
                               (BoolV (equal? a b))
                               (BoolV #f))]
-    [('make-array (list (NumV (? real? sz)) val))
-     (if (< sz 1) (error 'apply-op "DRMG: size is too small ~e" sz)
-         (begin
-           (for ([i (in-range sz)])
-             (set-next store val)) 
-           (ArrayV (cast (- (get-next store) sz) Natural) (cast sz Natural))))]
+    [('str-eq? (list a b)) (if (and (string? a) (string? b))
+                              (BoolV (equal? a b))
+                              (BoolV #f))]
     [('array (list vals ...)) (if (< (length vals) 1)
                                   (error 'apply-op "DRMG: must give values") ;;this is a bad error message
                                   (begin
                                     (for ([v vals])
                                       (set-next store v))
-                                    (ArrayV (cast (- (get-next store) (length vals)) Natural) (length vals))))]
-    [('aref (list (ArrayV start len)
-                  (NumV (? exact-nonnegative-integer? index))))
-     (if (or (>= index len) (< len 0))
-         (error 'apply-op "DRMG: index out of bounds")
-         (vector-ref store (+ start index)))]
-    [('aset! (list (ArrayV start len)
-                   (NumV (? exact-nonnegative-integer? index))
-                   val))
-     (if (>= index len)
-         (error 'apply-op "DRMG: index out of bounds")
-         (begin
-           (vector-set! store (+ start index) val)
-           (NullV)))]
-    [('begin (list params ...)) (last (cast params (Listof Value)))] 
+                                    (ArrayV (cast (- (get-next store) (length vals)) Natural) (length vals))))] 
     [(o v)
      (define vals : (Listof String)
        (for/list ([i v])
@@ -322,6 +305,11 @@
     [(list fun args ...) (AppC (parse fun)
                                (for/list ([arg (in-list args)])
                                  (parse arg)))]
+    ;; Q: do any errors need to be raised for these cases?
+    [(list 'begin exprs ...) (BeginC (map parse exprs))]
+    [(list 'make-array len val) (MakeArrC (parse len) (parse val))]
+    [(list 'aset! arr idx val) (AsetC (parse arr) (parse idx) (parse val))]
+    [(list 'aref arr idx) (ArefC (parse arr) (parse idx))]
     ;; improper syntax
     [e (error "DRMG: Syntax error on input" e)]))
 
@@ -384,7 +372,7 @@
     ;;         (FunT-ret-type f-type)
     ;;         (error 'type-check "provided argument should match specified type"))
     ;;     (error 'type-check "~e is not a valid function" f))
-     ]))
+     (NullT)]))
 
 ;; interp
 ;; interperates provided abstact sytax trees in the form of ExprC's into values
@@ -397,7 +385,7 @@
     ;; IdC 
     [(IdC i) (vector-ref store (lookup i env))]
     ;; LamC
-    [(LamC a b) (CloV (get-args a) b env)]
+    [(LamC a t b) (CloV (get-args a) b env)]
     ;; AppC
     [(AppC f as)
      (define vals : (Listof Value)
@@ -412,19 +400,44 @@
                 store)]
        [(PrimV op) (apply-op op vals store)]
        [other (error 'interp "DRMG: ~e must be a valid function" (serialize other))])]
-    ;; IfC
+    ;; if
     [(IfC c t f)
      (match (interp c env store)
        [(BoolV #t) (interp t env store)]
        [(BoolV #f) (interp f env store)]
        [other (error 'interp "DRMG: ~e must evaluate to a boolean value"
                      (serialize other))])]
+    ;; rocal
     [(RocalC f b in)
      (begin  (define f-loc (get-next store))
              (set-next store (StrV "bogus"))
              (define new-env (cons (Binding (IdC-i f) f-loc) env))
              (vector-set! store f-loc (interp b new-env store))
-             (interp in new-env store))]))
+             (interp in new-env store))]
+    ;; begin
+    [(BeginC exprs)
+     (define vals (map interp exprs env))
+     (last vals)]
+    ;; make-array
+    [(MakeArrC sz val) (if (< sz 1) (error 'apply-op "DRMG: size is too small ~e" sz)
+         (begin
+           (for ([i (in-range sz)])
+             (set-next store val)) 
+           (ArrayV (cast (- (get-next store) sz) Natural) (cast sz Natural))))]
+    ;; aset!
+    [(AsetC arr index val)
+     (define a (interp arr env))
+     (if (>= index (ArrayV-len a))
+         (error 'apply-op "DRMG: index out of bounds")
+         (begin
+           (vector-set! store (+ (ArrayV-start a) index) val)
+           (NullV)))]
+    ;; aref
+    [(ArefC arr index)
+     (define a (interp arr env))
+     (if (or (>= index (ArrayV-len a)) (< (ArrayV-len a) 0))
+         (error 'apply-op "DRMG: index out of bounds")
+         (vector-ref store (+ (ArrayV-start a) index)))]))
 
 ;; top-interp
 ;; calls parse and interp on a given program
