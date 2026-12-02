@@ -46,7 +46,7 @@
 (define-type Env (Listof Binding))
 
 ;; define expressions
-(define-type ExprC (U NumC IdC StrC IfC LamC AppC SetC RocalC))
+(define-type ExprC (U NumC IdC StrC IfC LamC AppC RocalC BeginC MakeArrC AsetC ArefC))
 
 ;; ExprC structs
 (struct NumC ([n : Real]) #:transparent)
@@ -55,8 +55,11 @@
 (struct IfC ([cond : ExprC] [t : ExprC] [f : ExprC]) #:transparent)
 (struct LamC ([args : (Listof IdC)] [a-tys : (Listof Ty)] [body : ExprC]) #:transparent)
 (struct AppC ([func : ExprC] [args : (Listof ExprC)]) #:transparent)
-(struct SetC ([thing : IdC] [index : ExprC]) #:transparent)
 (struct RocalC ([func : IdC] [body : ExprC] [in : ExprC]) #:transparent)
+(struct BeginC ([exprs : (Listof ExprC)]) #:transparent)
+(struct MakeArrC ([len : ExprC] [init-val : ExprC]) #:transparent)
+(struct AsetC ([arr : ExprC] [idx : ExprC] [new-val : ExprC]) #:transparent)
+(struct ArefC ([arr : ExprC] [idx : ExprC]) #:transparent)
 
 ;; define values
 (define-type Value (U NumV BoolV StrV CloV PrimV ArrayV NullV))
@@ -75,7 +78,7 @@
 ;; make-store
 ;; creates the store with all primitives and standard values preloaded
 (define (make-store [sz : Natural]) : (Vectorof Value)
-  (if (< sz 17)
+  (if (< sz 13)
       (error "DRMG: store size is too small")
       (let ([store : (Vectorof Value)
                    (make-vector sz (ann (NullV) Value))])
@@ -91,11 +94,7 @@
         (vector-set! store 9 (PrimV 'strlen))
         (vector-set! store 10 (PrimV 'num-eq?))
         (vector-set! store 11 (PrimV 'str-eq?))
-        (vector-set! store 12 (PrimV 'make-array))
-        (vector-set! store 13 (PrimV 'array))
-        (vector-set! store 14 (PrimV 'aref))
-        (vector-set! store 15 (PrimV 'aset!))
-        (vector-set! store 16 (PrimV 'begin))
+        (vector-set! store 12 (PrimV 'array))
         store)))
 
 ;; top environment
@@ -112,11 +111,7 @@
                  (Binding 'strlen 9)
                  (Binding 'num-eq? 10)
                  (Binding 'str-eq? 11)
-                 (Binding 'make-array 12)
-                 (Binding 'array 13)
-                 (Binding 'aref 14)
-                 (Binding 'aset! 15)
-                 (Binding 'begin 16)))
+                 (Binding 'array 12)))
 
 ;; set-next
 ;; stores a provided value at the next available position in the store
@@ -160,9 +155,6 @@
     [(PrimV _) "#<primop>"]
     [(ArrayV _ _) "#<array>"]
     [(NullV) "#<null>"]))
-
-;; TODO: WHAT DO I DO ABOUT THESE???
-;; Do I need both???
 
 ;; lookup
 ;; look up Binding in current environment
@@ -326,8 +318,6 @@
     ;;rocal
     [(list 'rocal (list (? symbol? func) '=  body) 'in in)
      (RocalC (IdC func) (parse body) (parse in))]
-    ;; SetC mutation
-    [(list (? symbol? sym) ':= index) (SetC (IdC sym) (parse index))]
     ;;AppC
     [(list fun args ...) (AppC (parse fun)
                                (for/list ([arg (in-list args)])
@@ -335,13 +325,19 @@
     ;; improper syntax
     [e (error "DRMG: Syntax error on input" e)]))
 
-;; TODO: I do not know what the point of this is...
 ;; parse-type
 ;; parses an Sexp and returns the type of the expression
 (define (parse-type [s : Sexp]) : Type
   (match s
-    [(? real? n) (NumT)]
-    [(? string? s) (StrT)]))
+    ['Real (NumT)]
+    ['Str (StrT)]
+    ['Bool (BoolT)]
+    ['Null (NullT)]
+    [(list 'Arr ty) (ArrT (parse-type ty))]
+    [(list tys ... '-> r-ty)
+     (define p-tys (for/list ([ty (cast tys (Listof Type))])
+                     (parse-type ty)))
+     (FunT p-tys (parse-type r-ty))]))
 
 ;; check-param-types
 ;; checks that the types of the provided arguments match the expected types of the
@@ -353,7 +349,8 @@
     [(_ '()) (error 'check-param-types "DRMG: not enough arguments given")]
     [((cons f-as r-as) (cons f-ts r-ts)) (if (equal? (type-check f-as env) r-ts)
                                              (check-param-types r-as r-ts env)
-                                             (error 'check-param-types "DRMG: incorrect type given for ~e" f-as))]))
+                                             (error 'check-param-types
+                                                    "DRMG: incorrect type given for ~e" f-as))]))
 
 ;; type checker
 ;; goes through the ASTs of the program and evaluates them in the given type env
@@ -368,24 +365,26 @@
     [(NumC n) (NumT)]
     [(StrC s) (StrT)]
     [(IdC s) (lookup-ty s env)]
-    ;; TODO: Are there SetC's in DRMG7?
-    [(IfC c t f)
-     (define c-ty (type-check c env))
-     ;; TODO: Do I just return null??
-     ;; How do I know which one to type check w/o running the cond code?
-     (if (BoolT? c-ty)
-         (begin
-           (type-check t env)
-           (type-check f env)
-           (NullT))
-         (error 'type-check "DRMG: if conditionals must be of type boolean"))]
+    [(IfC c t f) ;; TODO: fill out properly w/ new rules
+     (match (type-check c env)
+       [(BoolT)
+        (define t-ty (type-check t env))
+        (define f-ty (type-check f env))
+        (if (equal? t-ty f-ty)
+            t-ty
+            (error 'type-check "DRMG: then and else cases must have the same type"))]
+       [_ (error 'type-check "DRMG: if conditions must evaluate to a boolean")])
+     ]
     [(AppC f as)
-     (define f-ty (type-check f env))
-     (define p-tys (FunT-p-tys f-ty))
-     (if (FunT? f-ty)
-         (begin (check-param-types as p-tys env)
-                (FunT-ret-ty f-ty))
-         (error 'type-check "DRMG: ~e is not a valid function" (serialize f)))]))
+     ;; TODO: copy lab code but use a match statement
+    ;; (define f-type (type-check f tenv))
+    ;; (define a-type (type-check a tenv))
+    ;; (if (FunT? f-type)
+    ;;     (if (equal? (FunT-id-type f-type) a-type)
+    ;;         (FunT-ret-type f-type)
+    ;;         (error 'type-check "provided argument should match specified type"))
+    ;;     (error 'type-check "~e is not a valid function" f))
+     ]))
 
 ;; interp
 ;; interperates provided abstact sytax trees in the form of ExprC's into values
@@ -399,13 +398,6 @@
     [(IdC i) (vector-ref store (lookup i env))]
     ;; LamC
     [(LamC a b) (CloV (get-args a) b env)]
-    ;;SetC
-    [(SetC sym loc)
-     (begin
-       (vector-set! store
-                    (lookup (IdC-i sym) env)
-                    (interp loc env store))
-       (NullV))] ;;????????
     ;; AppC
     [(AppC f as)
      (define vals : (Listof Value)
@@ -442,9 +434,9 @@
 
 ;; Tests
 
-(define error-store (make-store 17))
+(define error-store (make-store 13))
 
-(check-equal? (vector-ref error-store 0) (NumV 17))
+(check-equal? (vector-ref error-store 0) (NumV 13))
 
 (check-exn (regexp (regexp-quote "DRMG: Store ran out of space"))
            (lambda () (set-next error-store (NumV 1))))
