@@ -55,7 +55,7 @@
 (struct IfC ([cond : ExprC] [t : ExprC] [f : ExprC]) #:transparent)
 (struct LamC ([args : (Listof IdC)] [a-tys : (Listof Ty)] [body : ExprC]) #:transparent)
 (struct AppC ([func : ExprC] [args : (Listof ExprC)]) #:transparent)
-(struct RocalC ([func : IdC] [body : ExprC] [in : ExprC]) #:transparent)
+(struct RocalC ([func : IdC] [f-ty : Ty] [body : ExprC] [in : ExprC]) #:transparent)
 (struct BeginC ([exprs : (Listof ExprC)]) #:transparent)
 (struct MakeArrC ([len : ExprC] [init-val : ExprC]) #:transparent)
 (struct AsetC ([arr : ExprC] [idx : ExprC] [new-val : ExprC]) #:transparent)
@@ -78,7 +78,7 @@
 ;; make-store
 ;; creates the store with all primitives and standard values preloaded
 (define (make-store [sz : Natural]) : (Vectorof Value)
-  (if (< sz 13)
+  (if (< sz 12)
       (error "DRMG: store size is too small")
       (let ([store : (Vectorof Value)
                    (make-vector sz (ann (NullV) Value))])
@@ -94,7 +94,6 @@
         (vector-set! store 9 (PrimV 'strlen))
         (vector-set! store 10 (PrimV 'num-eq?))
         (vector-set! store 11 (PrimV 'str-eq?))
-        (vector-set! store 12 (PrimV 'array))
         store)))
 
 ;; top environment
@@ -110,8 +109,22 @@
                  (Binding 'substring 8)
                  (Binding 'strlen 9)
                  (Binding 'num-eq? 10)
-                 (Binding 'str-eq? 11)
-                 (Binding 'array 12)))
+                 (Binding 'str-eq? 11)))
+
+;; top-tenv
+;; creates a type environment with primitives and standard types
+(define top-tenv (list
+                  (TBinding 'true (BoolT))
+                  (TBinding 'false (BoolT))
+                  (TBinding '+ (FunT (list (NumT) (NumT)) (NumT)))
+                  (TBinding '- (FunT (list (NumT) (NumT)) (NumT)))
+                  (TBinding '* (FunT (list (NumT) (NumT)) (NumT)))
+                  (TBinding '/ (FunT (list (NumT) (NumT)) (NumT)))
+                  (TBinding '<= (FunT (list (NumT) (NumT)) (BoolT)))
+                  (TBinding 'substring (FunT (list (StrT) (NumT) (NumT)) (StrT)))
+                  (TBinding 'strlen (FunT (list (StrT)) (NumT)))
+                  (TBinding 'num-eq? (FunT (list (NumT) (NumT)) (BoolT)))
+                  (TBinding 'str-eq? (FunT (list (StrT) (StrT)) (BoolT)))))
 
 ;; set-next
 ;; stores a provided value at the next available position in the store
@@ -139,7 +152,6 @@
     [(equal? id '->) #f]
     [(equal? id 'in) #f]
     [(equal? id 'rocal) #f]
-    [(equal? id ':=) #f]
     [(equal? id 'begin) #f]
     [(equal? id ':) #f]
     [else #t]))
@@ -169,7 +181,7 @@
 
 ;; lookup-ty
 ;; look up Binding in current environment
-(define (lookup-ty [for : Symbol] [env : TEnv]) : Type
+(define (lookup-ty [for : Symbol] [env : TEnv]) : Ty
   (match env
     ['() (error 'lookup "DRMG: ~e not found" for)]
     [(cons (TBinding name ty) r)
@@ -235,11 +247,12 @@
          (error 'apply-op "DRMG: invalid use of substring"))]
     [('strlen (list (StrV s))) (NumV (string-length s))]
     [('num-eq? (list a b)) (if (and (real? a) (real? b))
-                              (BoolV (equal? a b))
-                              (BoolV #f))]
+                               (BoolV (equal? a b))
+                               (BoolV #f))]
     [('str-eq? (list a b)) (if (and (string? a) (string? b))
-                              (BoolV (equal? a b))
-                              (BoolV #f))]
+                               (BoolV (equal? a b))
+                               (BoolV #f))]
+    ;; TODO: move to interp - array is no longer a primitive
     [('array (list vals ...)) (if (< (length vals) 1)
                                   (error 'apply-op "DRMG: must give values") ;;this is a bad error message
                                   (begin
@@ -269,43 +282,48 @@
     ;;LamC
     ;;(struct LamC ([args : (Listof IdC)] [body : ExprC]) #:transparent)
     [(list '% args ... '-> body)
-     (let ([parsed-args (for/list : (Listof IdC)
-                          ([arg (cast args (Listof Sexp))])
-                          (if (IdC? (parse arg))
-                              (cast (parse arg) IdC)
-                              (error "DRMG: wrong type")
-                              )
-
-                          )])
-       (if (equal? (length (remove-duplicates parsed-args))
-                   (length parsed-args))
-           (LamC parsed-args (parse body))
-           (error "DRMG: duplicate variables")))]
+     (match args
+       [(list (list ids ': types) ...)
+        (let ([parsed-args (for/list : (Listof IdC)
+                             ([id (cast ids (Listof Sexp))])
+                             (if (IdC? (parse id))
+                                 (cast (parse id) IdC)
+                                 (error "DRMG: wrong type")
+                                 ))]
+              [parsed-types (for/list : (Listof Ty)
+                              ([type (cast types (Listof Sexp))])
+                              (parse-type type))])
+          (if (equal? (length (remove-duplicates parsed-args))
+                      (length parsed-args))
+              (LamC parsed-args parsed-types (parse body))
+              (error "DRMG: duplicate variables")))])]
     ;;local
     [(list 'local args ... 'in body)
-     (let* ([arg-list (cast args (Listof (Listof Sexp)))]
-            [params (for/list : (Listof IdC) 
-                      ([arg arg-list])
-                      (if (and (= (length arg) 3) (equal? (second arg) '=))
-                          ;; has to have 3 elements and the second must be =
-                          (cast (parse (first arg)) IdC)
-                          ;; the first is the IdC, the x in x = 3
-                          (error 'parse "DRMG: Syntax error on input")))])
-       (if (equal? (length (remove-duplicates params))
-                   (length params))
-           (AppC (LamC params (parse body))
-                 (for/list : (Listof ExprC)
-                   ([arg arg-list])
-                   (parse (third arg))))
-           (error 'parse "DRMG: duplicate variables")))]
+     (match args
+       [(list (list args ': types '= exprs) ...)
+        (let* ([arg-list (cast args (Listof (Listof Sexp)))]
+               [params (for/list : (Listof IdC) 
+                         ([arg arg-list])
+                         (if (and (= (length arg) 3) (equal? (second arg) '=))
+                             ;; has to have 3 elements and the second must be =
+                             (cast (parse (first arg)) IdC)
+                             ;; the first is the IdC, the x in x = 3
+                             (error 'parse "DRMG: Syntax error on input")))]
+               [p-types (map parse-type types)])
+          (if (equal? (length (remove-duplicates params))
+                      (length params))
+              (AppC (LamC params p-types (parse body))
+                    (for/list : (Listof ExprC)
+                      ([expr exprs])
+                      (parse expr)))
+              (error 'parse "DRMG: duplicate variables")))])]
     ;;rocal
-    [(list 'rocal (list (? symbol? func) '=  body) 'in in)
-     (RocalC (IdC func) (parse body) (parse in))]
+    [(list 'rocal (list (? symbol? func) ': type '=  body) 'in in)
+     (RocalC (IdC func) (parse-type type) (parse body) (parse in))]
     ;;AppC
     [(list fun args ...) (AppC (parse fun)
                                (for/list ([arg (in-list args)])
                                  (parse arg)))]
-    ;; Q: do any errors need to be raised for these cases?
     [(list 'begin exprs ...) (BeginC (map parse exprs))]
     [(list 'make-array len val) (MakeArrC (parse len) (parse val))]
     [(list 'aset! arr idx val) (AsetC (parse arr) (parse idx) (parse val))]
@@ -315,17 +333,14 @@
 
 ;; parse-type
 ;; parses an Sexp and returns the type of the expression
-(define (parse-type [s : Sexp]) : Type
+(define (parse-type [s : Sexp]) : Ty
   (match s
     ['Real (NumT)]
     ['Str (StrT)]
     ['Bool (BoolT)]
     ['Null (NullT)]
     [(list 'Arr ty) (ArrT (parse-type ty))]
-    [(list tys ... '-> r-ty)
-     (define p-tys (for/list ([ty (cast tys (Listof Type))])
-                     (parse-type ty)))
-     (FunT p-tys (parse-type r-ty))]))
+    [(list args ... '-> ret) (FunT (map parse-type args) (parse-type ret))]))
 
 ;; check-param-types
 ;; checks that the types of the provided arguments match the expected types of the
@@ -348,12 +363,12 @@
 ;;(struct AppC ([func : ExprC] [args : (Listof ExprC)]) #:transparent)
 ;;(struct RocalC ([func : IdC] [body : ExprC] [in : ExprC]) #:transparent)
 
-(define (type-check [e : ExprC] [env : TEnv]) : Type
+(define (type-check [e : ExprC] [env : TEnv]) : Ty
   (match e
     [(NumC n) (NumT)]
     [(StrC s) (StrT)]
     [(IdC s) (lookup-ty s env)]
-    [(IfC c t f) ;; TODO: fill out properly w/ new rules
+    [(IfC c t f)
      (match (type-check c env)
        [(BoolT)
         (define t-ty (type-check t env))
@@ -364,16 +379,97 @@
        [_ (error 'type-check "DRMG: if conditions must evaluate to a boolean")])
      ]
     [(AppC f as)
-     ;; TODO: copy lab code but use a match statement
-    ;; (define f-type (type-check f tenv))
-    ;; (define a-type (type-check a tenv))
-    ;; (if (FunT? f-type)
-    ;;     (if (equal? (FunT-id-type f-type) a-type)
-    ;;         (FunT-ret-type f-type)
-    ;;         (error 'type-check "provided argument should match specified type"))
-    ;;     (error 'type-check "~e is not a valid function" f))
-     (NullT)]))
+     (define f-ty (type-check f env))
+     (define a-tys (for/list ([a as])
+                     (type-check a env)))
+     (match f-ty
+       [(FunT ids ret) (begin
+                         (for ([id ids] [a-ty a-tys])
+                           (if (equal? id a-ty)
+                               (void)
+                               (error 'type-check
+                                      "provided argument should match specified type")))
+                         ret)]
+       [_ (error 'type-check "~e is not a valid function" f)])]
+    ;;(struct LamC ([args : (Listof IdC)] [a-tys : (Listof Ty)] [body : ExprC]) #:transparent)
+    ;;i definetly don't think this was the easiest way I could've done this...
+    [(LamC args argtyps body)
+     ;;add all of the args and argtypes into the environment
+     (define new-env env) ;;create a new environment that consists fo what's already in the environment
+     ;;for each arg and argtyp make those two into a tbinding and then make that into a list and then apend that to the new environment
+     (for ([i (in-range (length args))])
+       (append new-env (list (TBinding (list-ref args i) (list-ref argtyps i)))))
+     (FunT argtyps type-check body new-env)] ;;idk if this is rightncxnnl
+    ;;(struct RocalC ([func : IdC] [body : ExprC] [in : ExprC]) #:transparent)
+    [(RocalC f f-ty body in)
+     (define new-env (cons (TBinding (IdC-i f) f-ty) env))
 
+     (define body-ty (type-check body new-env))
+
+     (if (equal? body-ty f-ty)
+         (type-check in new-env)
+         (error 'type-check
+                "DRMG: Recursive definition has incorrect type. Expected: ~e, Actual: ~e"
+                f-ty body-ty))]
+    ;; begin
+    [(BeginC exprs)
+     (define types (for/list ([e exprs])
+                     (type-check e env)))
+     (last types)]
+    ;; make-array
+    ;;(struct ArrT ([a-ty : Ty]) #:transparent)
+    [(MakeArrC size value)
+     (if (NumT? (type-check size env))
+         ;;check the type of each value and make sure that they are all the same type
+         (let ([first-type (type-check (first value) env)])
+           (begin
+           (for ([v value])
+             (if (equal? first-type v) ;;if this value is the same as the first value
+                 (ArrT first-type) ;;do nothing
+                 (error 'type-check "DRMG: all values in an array must be the same type")))
+           (ArrT first-type))) ;;get the type of the first value in the list and then check each other value against that
+         (error 'type-check "DRMG: size must be a real number"))]
+    ;; aset!
+    ;; (struct AsetC ([arr : ExprC] [idx : ExprC] [new-val : ExprC]) #:transparent)
+    ;;(struct NullT () #:transparent)
+    ;;(struct ArrT ([a-ty : Ty]) #:transparent)
+    #;(    procedure
+
+           (aset! array idx newval) → Null
+
+           array : {Arr T}
+           idx : Real
+           newval : T)
+    [(AsetC array idx value)
+     (define arr-type (type-check array env))
+     (match arr-type
+       [(ArrT a-ty)
+        (define id-type (type-check idx env))
+        (if (NumT? id-type)
+            (let ([val-typ (type-check value)])
+                   (if (equal? a-ty val-typ)
+                       (NullT)
+                       (error 'type-check "DRMG: Expected: ~e, Actual: ~e" a-ty id-type)))
+            (error 'type-check "DRMG: Expected: NumT, Actual: ~e" id-type))] ;;id if i did this right
+       [_ (error 'type-check "DRMG: Expected: ArrT, Actual: ~e" arr-type)])]
+    ;; aref
+    [(ArefC array idx)
+     (define arr-type (type-check array env))
+     (match arr-type
+       [(ArrT a-ty)
+        (define id-type (type-check idx env))
+        (if (NumT? id-type)
+            a-ty ;;??
+            (error 'type-check "DRMG: Expected: NumT, Actual: ~e" id-type))]
+       [_ (error 'type-check "DRMG: Expected: ArrT, Actual: ~e" arr-type)])
+     (define arr (interp array env make-store))
+     (define i (interp idx env make-store))
+     (match* (arr i)
+       [((ArrayV start len) (NumV (? exact-nonnegative-integer? index))) (if (or (>= index len) (< len 0))
+                                                                             (error 'apply-op "DRMG: index out of bounds")
+                                                                             (vector-ref make-store (+ start index)))]
+       [(_ _) (error 'interp "DRMG: aref must be given an array and an index")])]))
+ 
 ;; interp
 ;; interperates provided abstact sytax trees in the form of ExprC's into values
 (define (interp [exp : ExprC] [env : Env] [store : (Vectorof Value)]) : Value
@@ -385,7 +481,7 @@
     ;; IdC 
     [(IdC i) (vector-ref store (lookup i env))]
     ;; LamC
-    [(LamC a t b) (CloV (get-args a) b env)]
+    [(LamC a _ b) (CloV (get-args a) b env)]
     ;; AppC
     [(AppC f as)
      (define vals : (Listof Value)
@@ -408,7 +504,7 @@
        [other (error 'interp "DRMG: ~e must evaluate to a boolean value"
                      (serialize other))])]
     ;; rocal
-    [(RocalC f b in)
+    [(RocalC f _ b in)
      (begin  (define f-loc (get-next store))
              (set-next store (StrV "bogus"))
              (define new-env (cons (Binding (IdC-i f) f-loc) env))
@@ -416,38 +512,56 @@
              (interp in new-env store))]
     ;; begin
     [(BeginC exprs)
-     (define vals (map interp exprs env))
+     (define vals (for/list ([e exprs])
+                    (interp e env store)))
      (last vals)]
     ;; make-array
-    [(MakeArrC sz val) (if (< sz 1) (error 'apply-op "DRMG: size is too small ~e" sz)
-         (begin
-           (for ([i (in-range sz)])
-             (set-next store val)) 
-           (ArrayV (cast (- (get-next store) sz) Natural) (cast sz Natural))))]
+    [(MakeArrC size value)
+     (define sz (interp size env store))
+     (define val (interp value env store))
+     (match sz
+       [(NumV (? real? sz))
+        (if (< sz 1) (error 'apply-op "DRMG: size is too small ~e" sz)
+            (begin
+              (for ([i (in-range sz)])
+                (set-next store val)) 
+              (ArrayV (cast (- (get-next store) sz) Natural) (cast sz Natural))))]
+       [_ (error 'interp "DRMG: size must be a real number")])]
     ;; aset!
-    [(AsetC arr index val)
-     (define a (interp arr env))
-     (if (>= index (ArrayV-len a))
-         (error 'apply-op "DRMG: index out of bounds")
-         (begin
-           (vector-set! store (+ (ArrayV-start a) index) val)
-           (NullV)))]
+    [(AsetC array idx value)
+     (define arr (interp array env store))
+     (define i (interp idx env store))
+     (define val (interp value env store))
+     (match* (arr i val)
+       [((ArrayV start len) (NumV (? exact-nonnegative-integer? index)) val)
+        (if (>= index len)
+            (error 'apply-op "DRMG: index out of bounds")
+            (begin
+              (vector-set! store (+ start index) val)
+              (NullV)))]
+       [(_ _ _) (error 'interp "DRMG: aset! requires an array, an index, and a value")])]
     ;; aref
-    [(ArefC arr index)
-     (define a (interp arr env))
-     (if (or (>= index (ArrayV-len a)) (< (ArrayV-len a) 0))
-         (error 'apply-op "DRMG: index out of bounds")
-         (vector-ref store (+ (ArrayV-start a) index)))]))
+    [(ArefC array idx)
+     (define arr (interp array env store))
+     (define i (interp idx env store))
+     (match* (arr i)
+       [((ArrayV start len) (NumV (? exact-nonnegative-integer? index))) (if (or (>= index len) (< len 0))
+                                                                             (error 'apply-op "DRMG: index out of bounds")
+                                                                             (vector-ref store (+ start index)))]
+       [(_ _) (error 'interp "DRMG: aref must be given an array and an index")])]))
 
 ;; top-interp
 ;; calls parse and interp on a given program
 ;; returns a string of the included ExprC's and the final result
 (define (top-interp [s : Sexp]) : String
-  (serialize (interp (parse s) top-env (make-store 2000))))
+  (define parsed-code (parse s))
+  (begin
+    (type-check parsed-code top-tenv)
+    (serialize (interp parsed-code top-env (make-store 2000)))))
 
 ;; Tests
 
-(define error-store (make-store 13))
+(define error-store (make-store 12))
 
 (check-equal? (vector-ref error-store 0) (NumV 13))
 
